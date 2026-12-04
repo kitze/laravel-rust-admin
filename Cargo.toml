@@ -1,0 +1,23 @@
+[package]
+name = "laravel-rust-admin"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT"
+authors = ["Kitze <kitze@kitze.io>"]
+repository = "https://github.com/kitze/laravel-rust-admin"
+readme = "README.md"
+description = "Admin tooling for Laravel for Rust: session impersonation with Inertia props, user ban enforcement middleware with expired-ban auto-clearing, immutable append-only audit logs, redacted runtime diagnostics, and revenue/ops summaries."
+keywords = ["laravel", "admin", "impersonation", "audit-log", "bans"]
+categories = ["web-programming"]
+
+[dependencies]
+laravel-rust = { version = "0.2.0", default-features = false, features = ["database"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+
+[dev-dependencies]
+laravel-rust = { version = "0.2.0", default-features = false, features = ["database-sqlite"] }
+tokio = { version = "1", features = ["macros", "sync", "time"] }
