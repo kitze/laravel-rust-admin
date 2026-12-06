@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use crate::config::{
     AdminConfig, DEFAULT_SESSION_USER_ID_KEY, default_ban_exempt_paths, validate_safe_redirect_path,
+    validate_session_key,
 };
 use crate::error::{AdminError, MAX_ID_LEN, validate_optional_reason, validate_strict_id};
 
@@ -108,8 +109,31 @@ pub trait BanLookup: Send + Sync + 'static {
         user_id: &'a str,
     ) -> BoxFuture<'a, Result<Option<BanRecord>, AdminError>>;
 
-    /// Clears the ban state for `user_id` (invoked when auto-clearing expired bans).
+    /// Clears the ban state for `user_id`.
     fn clear_ban<'a>(&'a self, user_id: &'a str) -> BoxFuture<'a, Result<(), AdminError>>;
+
+    /// Atomically clears the ban for `user_id` ONLY if it is still a timed ban expired at or before
+    /// `expired_by`, returning `true` when a ban was cleared.
+    ///
+    /// SQL-backed custom implementors SHOULD override this with a conditional `UPDATE ... WHERE
+    /// ban_expires_at IS NOT NULL AND ban_expires_at <= expired_by` so a concurrent re-ban cannot
+    /// be wiped by a stale read.
+    fn clear_expired_ban<'a>(
+        &'a self,
+        user_id: &'a str,
+        expired_by: i64,
+    ) -> BoxFuture<'a, Result<bool, AdminError>> {
+        Box::pin(async move {
+            let Some(latest) = self.get_ban(user_id).await? else {
+                return Ok(false);
+            };
+            if !latest.is_expired(expired_by) {
+                return Ok(false);
+            }
+            self.clear_ban(user_id).await?;
+            Ok(true)
+        })
+    }
 
     /// Checks whether `user_id` is currently banned, automatically clearing expired timed bans.
     fn check_ban<'a>(&'a self, user_id: &'a str) -> BoxFuture<'a, Result<BanCheck, AdminError>> {
@@ -121,11 +145,16 @@ pub trait BanLookup: Send + Sync + 'static {
                 return Ok(BanCheck::Allowed);
             }
             let now = laravel::now().timestamp().as_second();
-            if record.is_expired(now) {
-                self.clear_ban(user_id).await?;
+            if !record.is_expired(now) {
+                return Ok(BanCheck::Banned(record));
+            }
+            if self.clear_expired_ban(user_id, now).await? {
                 return Ok(BanCheck::ExpiredCleared);
             }
-            Ok(BanCheck::Banned(record))
+            match self.get_ban(user_id).await? {
+                Some(latest) if latest.is_active(now) => Ok(BanCheck::Banned(latest)),
+                _ => Ok(BanCheck::Allowed),
+            }
         })
     }
 }
@@ -315,6 +344,32 @@ impl BanLookup for BanService {
 
     fn clear_ban<'a>(&'a self, user_id: &'a str) -> BoxFuture<'a, Result<(), AdminError>> {
         Box::pin(async move { Self::unban_user(self, user_id).await })
+    }
+
+    fn clear_expired_ban<'a>(
+        &'a self,
+        user_id: &'a str,
+        expired_by: i64,
+    ) -> BoxFuture<'a, Result<bool, AdminError>> {
+        Box::pin(async move {
+            let user_id = validate_strict_id("user_id", user_id, MAX_ID_LEN)?;
+            let now = laravel::now().timestamp().as_second();
+            let cleared = db::table("admin_user_bans")
+                .filter(
+                    col("user_id").eq(user_id)
+                        & col("banned").eq(true)
+                        & col("ban_expires_at").is_not_null()
+                        & col("ban_expires_at").le(expired_by),
+                )
+                .update(values! {
+                    banned: false,
+                    ban_reason: Option::<String>::None,
+                    ban_expires_at: Option::<i64>::None,
+                    updated_at: now,
+                })
+                .await?;
+            Ok(cleared > 0)
+        })
     }
 
     fn check_ban<'a>(&'a self, user_id: &'a str) -> BoxFuture<'a, Result<BanCheck, AdminError>> {
@@ -518,8 +573,16 @@ impl EnforceUserBan {
     }
 
     /// Configures the session key used by [`SessionUserIdResolver`].
+    ///
+    /// Invalid keys are rejected (retaining the previous valid resolver) so a malformed config
+    /// cannot silently cause ban enforcement to fail open.
     #[must_use]
     pub fn with_session_user_id_key(mut self, key: impl Into<String>) -> Self {
+        let key = key.into();
+        if let Err(err) = validate_session_key("session_user_id_key", &key) {
+            tracing::error!(error = %err, "Ignoring invalid session_user_id_key on EnforceUserBan");
+            return self;
+        }
         self.resolver = Arc::new(SessionUserIdResolver::new(key));
         self
     }
@@ -557,7 +620,10 @@ impl EnforceUserBan {
         let normalized_req = normalize_path(request_path);
 
         if let Some(ref redirect_url) = self.redirect_url {
-            let redirect_path = redirect_url.split('?').next().unwrap_or(redirect_url);
+            let redirect_path = redirect_url
+                .split(['?', '#'])
+                .next()
+                .unwrap_or(redirect_url);
             if path_matches(normalized_req, redirect_path) {
                 return true;
             }

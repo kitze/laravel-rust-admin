@@ -217,6 +217,11 @@ impl AdminAuditLogService {
                 self.config.audit_max_snapshot_bytes
             )));
         }
+        // Validate round-trip deserializability (e.g. serde_json's 128-level recursion limit)
+        // so `record` can never persist a row that bricks subsequent `find`/`list` queries.
+        serde_json::from_str::<Value>(&snapshot_json).map_err(|_| {
+            AdminError::InvalidInput("snapshot exceeds supported JSON nesting depth".into())
+        })?;
 
         let created_at = laravel::now().timestamp().as_second();
 

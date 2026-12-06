@@ -239,9 +239,7 @@ impl ServiceProvider for AdminServiceProvider {
 
         app.singleton(async |app| {
             let config = app.config().section::<AdminConfig>().clone();
-            if let Err(err) = config.validate() {
-                tracing::error!(error = %err, "Invalid ADMIN_* configuration");
-            }
+            config.validate().map_err(AdminError::InvalidConfig)?;
             Ok(AdminAuditLogService::new(config))
         });
 
@@ -254,9 +252,7 @@ impl ServiceProvider for AdminServiceProvider {
 
         app.singleton(move |app| async move {
             let config = app.config().section::<AdminConfig>().clone();
-            if let Err(err) = config.validate() {
-                tracing::error!(error = %err, "Invalid ADMIN_* configuration");
-            }
+            config.validate().map_err(AdminError::InvalidConfig)?;
             let app_env = app.config().app.env.as_str().to_owned();
             Ok(AdminService::with_started_at(config, app_env, boot_instant))
         });

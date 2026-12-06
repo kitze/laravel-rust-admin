@@ -1011,3 +1011,100 @@ fn impersonation_prop_inactive_and_active_serialization() {
     // Ensure `active_impersonation` is re-exported cleanly at module and crate root.
     let _fn_ptr: fn(&Session) -> Option<ImpersonationRecord> = active_impersonation;
 }
+
+fn create_app_with_invalid_config() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "sqlite"),
+            ("DATABASE_URL", "sqlite::memory:"),
+            ("ADMIN_SESSION_USER_ID_KEY", "_auth.web.id "),
+        ])
+        .with_providers(|providers| {
+            providers.add(AdminServiceProvider);
+        })
+        .refresh_database()
+        .create()
+}
+
+#[laravel::test(app = create_app_with_invalid_config)]
+async fn invalid_admin_config_fails_closed_on_service_resolution(
+    _app: Application,
+) -> laravel::Result<()> {
+    assert!(
+        laravel::container::resolve::<AdminService>().await.is_err(),
+        "invalid ADMIN_SESSION_USER_ID_KEY must fail closed instead of silently disabling ban enforcement"
+    );
+    assert!(
+        laravel::container::resolve::<AdminAuditLogService>()
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[laravel::test(app = create_app)]
+async fn rejects_deeply_nested_audit_snapshot_and_exempts_fragment_redirect_urls(
+    app: Application,
+) -> laravel::Result<()> {
+    let audit = app.resolve::<AdminAuditLogService>().await;
+
+    // 130-level nested object is < 1 KiB but exceeds serde_json's default 128 recursion limit.
+    let mut deep = Value::Null;
+    for _ in 0..130 {
+        let mut map = serde_json::Map::new();
+        map.insert("x".into(), deep);
+        deep = Value::Object(map);
+    }
+    let err = audit
+        .record(NewAuditLog::new("admin_1", "deep.test", "user", "u1").with_snapshot(deep))
+        .await
+        .expect_err("deeply nested snapshot must be rejected on write");
+    assert!(matches!(err, AdminError::InvalidInput(_)));
+    // Subsequent list() remains healthy.
+    assert!(audit.list(AuditLogQuery::new()).await?.is_empty());
+
+    // Redirect URL containing a `#fragment` must still exempt the base `/banned` path (no loop).
+    let store = InMemoryUsersTableBans::default();
+    store.rows.lock().unwrap().insert(
+        "banned_frag".into(),
+        BanRecord {
+            user_id: "banned_frag".into(),
+            banned: true,
+            ban_reason: Some("frag test".into()),
+            ban_expires_at: None,
+        },
+    );
+    let mw = EnforceUserBan::new(store)
+        .with_session_user_id_key("invalid key with spaces")
+        .with_redirect_url("/banned#support");
+    let frag_app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_routing(move |routing, _| {
+            let mw = mw.clone();
+            routing.web(move |route| {
+                route.middleware(mw).group(|route| {
+                    route.get("/dashboard", || async { "ok" });
+                    route.get("/banned", || async { "banned page" });
+                });
+            });
+        })
+        .create();
+
+    let session = json!({ "_auth": { "web": { "id": "banned_frag" } } });
+    // Invalid session key was ignored (retained valid `_auth.web.id` default), so /dashboard redirects.
+    frag_app
+        .get("/dashboard")
+        .with_session(&session)
+        .await
+        .assert_redirect_to("/banned#support");
+    // /banned is exempted despite the `#support` fragment in ban_redirect_url.
+    frag_app
+        .get("/banned")
+        .with_session(&session)
+        .await
+        .assert_ok()
+        .assert_see("banned page");
+
+    Ok(())
+}
