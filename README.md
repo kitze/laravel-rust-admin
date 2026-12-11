@@ -201,7 +201,7 @@ Admin tooling for Laravel for Rust: session impersonation with Inertia props, us
 
 # laravel-rust-admin
 
-Production admin primitives for **Laravel for Rust** (`laravel-rust >= 0.2.0`): session impersonation with Inertia shared props, user ban enforcement middleware with expired-ban auto-clearing, strictly append-only audit logs, redacted runtime diagnostics, and revenue/ops overview aggregation.
+Production admin primitives for **Laravel for Rust** (`laravel-rust >= 0.3.0`): session impersonation with Inertia shared props, user ban enforcement middleware with expired-ban auto-clearing, strictly append-only audit logs, redacted runtime diagnostics, and revenue/ops overview aggregation.
 
 ## Features
 
