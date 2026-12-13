@@ -1,4 +1,4 @@
-use laravel::db::{self, col, values};
+use laravel::db::{self, all, any, col, values};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -19,6 +19,34 @@ pub struct AdminAuditLog {
     pub reason: Option<String>,
     pub snapshot: Value,
     pub created_at: i64,
+}
+
+impl AdminAuditLog {
+    /// Returns a keyset pagination cursor pointing at this audit log entry.
+    #[must_use]
+    pub const fn cursor(&self) -> AuditLogCursor {
+        AuditLogCursor {
+            created_at: self.created_at,
+            id: self.id,
+        }
+    }
+}
+
+/// Keyset cursor for stable chronological pagination (`created_at DESC, id DESC`) without
+/// duplicate entries during concurrent appends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditLogCursor {
+    pub created_at: i64,
+    pub id: i64,
+}
+
+impl AuditLogCursor {
+    /// Creates a keyset cursor at `(created_at, id)`.
+    #[must_use]
+    pub const fn new(created_at: i64, id: i64) -> Self {
+        Self { created_at, id }
+    }
 }
 
 /// Input payload for appending a new immutable audit log entry.
@@ -77,6 +105,7 @@ pub struct AuditLogQuery {
     pub target_id: Option<String>,
     pub limit: Option<u64>,
     pub offset: Option<u64>,
+    pub before: Option<AuditLogCursor>,
 }
 
 impl AuditLogQuery {
@@ -126,6 +155,21 @@ impl AuditLogQuery {
     pub const fn offset(mut self, offset: u64) -> Self {
         self.offset = Some(offset);
         self
+    }
+
+    /// Sets an exclusive keyset cursor so only entries strictly older than `cursor`
+    /// (`created_at < cursor.created_at OR (created_at = cursor.created_at AND id < cursor.id)`)
+    /// are returned.
+    #[must_use]
+    pub const fn before(mut self, cursor: AuditLogCursor) -> Self {
+        self.before = Some(cursor);
+        self
+    }
+
+    /// Convenience helper setting the keyset cursor directly from the last entry of a prior page.
+    #[must_use]
+    pub const fn before_entry(self, entry: &AdminAuditLog) -> Self {
+        self.before(entry.cursor())
     }
 }
 
@@ -291,6 +335,15 @@ impl AdminAuditLogService {
         if let Some(ref target_id) = query.target_id {
             let target_id = validate_strict_id("target_id", target_id, MAX_ID_LEN)?;
             builder = builder.filter(col("target_id").eq(target_id));
+        }
+        if let Some(cursor) = query.before {
+            builder = builder.filter(any([
+                col("created_at").lt(cursor.created_at),
+                all([
+                    col("created_at").eq(cursor.created_at),
+                    col("id").lt(cursor.id),
+                ]),
+            ]));
         }
 
         builder = builder

@@ -1108,3 +1108,178 @@ async fn rejects_deeply_nested_audit_snapshot_and_exempts_fragment_redirect_urls
 
     Ok(())
 }
+
+#[test]
+fn ops_overview_checked_overflow_malformed_currencies_and_bounded_selection() {
+    use laravel_rust_admin::{
+        OpsError, try_summarize_ops_overview, try_summarize_ops_overview_limited,
+    };
+
+    // Exact i64::MAX succeeds; +1 overflows with OpsError::RevenueOverflow.
+    let exact_max = vec![SubscriptionMetricRow::new(Some(i64::MAX), Some("usd"), None)];
+    let ok = try_summarize_ops_overview(&exact_max, &[]).unwrap();
+    assert_eq!(ok.revenue[0].total, i64::MAX);
+
+    let overflow_total = vec![
+        SubscriptionMetricRow::new(Some(i64::MAX), Some("usd"), None).with_category("a"),
+        SubscriptionMetricRow::new(Some(1), Some("usd"), None).with_category("b"),
+    ];
+    assert_eq!(
+        try_summarize_ops_overview(&overflow_total, &[]).unwrap_err(),
+        OpsError::RevenueOverflow {
+            currency: "USD".into(),
+        }
+    );
+
+    // Malformed currency codes count as unverified, while trimmed 3-letter ASCII codes succeed.
+    let malformed = vec![
+        SubscriptionMetricRow::new(Some(100), Some("N/A"), None),
+        SubscriptionMetricRow::new(Some(100), Some("US$"), None),
+        SubscriptionMetricRow::new(Some(100), Some("123"), None),
+        SubscriptionMetricRow::new(Some(100), Some("dollars"), None),
+        SubscriptionMetricRow::new(Some(250), Some(" usd "), None),
+    ];
+    let overview = try_summarize_ops_overview(&malformed, &[]).unwrap();
+    assert_eq!(overview.subscriptions, 5);
+    assert_eq!(overview.unverified_amounts, 4);
+    assert_eq!(overview.revenue.len(), 1);
+    assert_eq!(overview.revenue[0].currency, "USD");
+    assert_eq!(overview.revenue[0].total, 250);
+
+    // Limited flagged selection matches unlimited prefix for 0, 1, 2, n, n+1 (including ties).
+    let flagged: Vec<FlaggedOrderItem> = [
+        ("ord_c", 200, "usd"),
+        ("ord_a", 200, " eur "),
+        ("ord_b", 200, "gbp"),
+        ("ord_new", 500, "usd"),
+        ("ord_old", 100, "cad"),
+    ]
+    .into_iter()
+    .map(|(id, ts, cur)| FlaggedOrderItem {
+        order_id: id.into(),
+        product_id: "p".into(),
+        user_id: None,
+        amount: 100,
+        currency: cur.into(),
+        flag_reason: None,
+        created_at: ts,
+    })
+    .collect();
+
+    let full = summarize_ops_overview(&[], &flagged);
+    for limit in [0, 1, 2, 3, flagged.len(), flagged.len() + 1] {
+        let limited = summarize_ops_overview_limited(&[], &flagged, limit);
+        let checked = try_summarize_ops_overview_limited(&[], &flagged, limit).unwrap();
+        let expected_len = limit.min(full.flagged_orders.len());
+        assert_eq!(limited.flagged_orders, full.flagged_orders[..expected_len]);
+        assert_eq!(checked.flagged_orders, full.flagged_orders[..expected_len]);
+    }
+}
+
+#[test]
+fn diagnostics_env_checklist_returns_trimmed_canonical_key() {
+    let env = Env::from_iter([("DATABASE_URL", "sqlite::memory:")]);
+    let checklist = check_env_with(
+        &env,
+        &[
+            EnvRequirement::required(" DATABASE_URL ", "database"),
+            EnvRequirement::required("   ", "database"),
+        ],
+    );
+    assert_eq!(checklist[0].key, "DATABASE_URL");
+    assert!(checklist[0].present);
+    assert_eq!(checklist[1].key, "");
+    assert!(!checklist[1].present);
+
+    let diag = DiagnosticsService::new("testing")
+        .with_ping_timeout(std::time::Duration::from_millis(500));
+    assert_eq!(diag.ping_timeout(), std::time::Duration::from_millis(500));
+}
+
+#[test]
+fn audit_config_rejects_excessive_combined_page_byte_budget() {
+    use laravel_rust_admin::{
+        ABSOLUTE_MAX_AUDIT_PAGE_SIZE, AdminConfig, MAX_AUDIT_MAX_SNAPSHOT_BYTES,
+        MAX_AUDIT_PAGE_BYTES,
+    };
+
+    let mut cfg = AdminConfig::default();
+    assert!(cfg.validate().is_ok());
+
+    // 1 MiB * 1000 = 1000 MiB > 32 MiB budget -> rejected.
+    cfg.audit_max_snapshot_bytes = MAX_AUDIT_MAX_SNAPSHOT_BYTES;
+    cfg.audit_max_page_size = ABSOLUTE_MAX_AUDIT_PAGE_SIZE;
+    assert!(cfg.validate().is_err());
+
+    // Exact boundary (1 MiB * 32 = 32 MiB) -> accepted.
+    cfg.audit_max_page_size = (MAX_AUDIT_PAGE_BYTES / MAX_AUDIT_MAX_SNAPSHOT_BYTES) as u64;
+    cfg.audit_default_page_size = cfg.audit_max_page_size;
+    assert!(cfg.validate().is_ok());
+}
+
+#[laravel::test(app = create_app)]
+async fn audit_log_uses_chronological_index_and_cursor_pagination_avoids_duplicates(
+    app: Application,
+) -> laravel::Result<()> {
+    let audit = app.resolve::<AdminAuditLogService>().await;
+
+    #[derive(laravel::db::FromRow)]
+    struct ExplainRow {
+        detail: String,
+    }
+
+    // Verify SQLite uses the (created_at, id) index without temp B-tree sorting.
+    let plan: Vec<String> = laravel::db::query!(
+        "EXPLAIN QUERY PLAN SELECT id, actor_id, action, target_type, target_id, reason, snapshot_json, created_at FROM admin_audit_logs ORDER BY created_at DESC, id DESC LIMIT 10"
+    )
+    .select_as::<ExplainRow>()
+    .await?
+    .into_iter()
+    .map(|row| row.detail)
+    .collect();
+    let plan_text = plan.join(" | ");
+    assert!(
+        plan_text.contains("admin_audit_logs_created_id_idx"),
+        "expected query plan to use admin_audit_logs_created_id_idx, got: {plan_text}"
+    );
+    assert!(
+        !plan_text.contains("USE TEMP B-TREE"),
+        "expected no temp B-tree sort, got: {plan_text}"
+    );
+
+    // Insert 3 records (likely sharing the same second timestamp), paginate page 1,
+    // append a 4th record mid-pagination, and verify keyset cursor returns remaining
+    // original records with zero duplicates.
+    let e1 = audit
+        .record(NewAuditLog::new("admin_1", "a.1", "user", "u1"))
+        .await
+        .unwrap();
+    let e2 = audit
+        .record(NewAuditLog::new("admin_1", "a.2", "user", "u2"))
+        .await
+        .unwrap();
+    let e3 = audit
+        .record(NewAuditLog::new("admin_1", "a.3", "user", "u3"))
+        .await
+        .unwrap();
+
+    let page1 = audit.list(AuditLogQuery::new().limit(2)).await.unwrap();
+    assert_eq!(
+        page1.iter().map(|e| e.id).collect::<Vec<_>>(),
+        vec![e3.id, e2.id]
+    );
+
+    // Concurrent append before page 2.
+    let _e4 = audit
+        .record(NewAuditLog::new("admin_1", "a.4", "user", "u4"))
+        .await
+        .unwrap();
+
+    let page2 = audit
+        .list(AuditLogQuery::new().limit(2).before_entry(&page1[1]))
+        .await
+        .unwrap();
+    assert_eq!(page2.iter().map(|e| e.id).collect::<Vec<_>>(), vec![e1.id]);
+
+    Ok(())
+}

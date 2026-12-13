@@ -27,7 +27,9 @@ use laravel::foundation::ServiceProvider;
 use laravel::http::Request;
 use laravel::session::Session;
 
-pub use crate::audit::{AdminAuditLog, AdminAuditLogService, AuditLogQuery, NewAuditLog};
+pub use crate::audit::{
+    AdminAuditLog, AdminAuditLogService, AuditLogCursor, AuditLogQuery, NewAuditLog,
+};
 pub use crate::bans::{
     BanCheck, BanLookup, BanRecord, BanRepository, BanService, BannedResponse, BoxFuture,
     EnforceUserBan, SessionUserIdResolver, UserIdResolver, extract_session_user_id,
@@ -38,12 +40,12 @@ pub use crate::config::{
     DEFAULT_AUDIT_MAX_PAGE_SIZE, DEFAULT_AUDIT_MAX_SNAPSHOT_BYTES, DEFAULT_AUDIT_PAGE_SIZE,
     DEFAULT_IMPERSONATION_SESSION_KEY, DEFAULT_IMPERSONATION_TTL_SECS,
     DEFAULT_MAX_IMPERSONATION_TTL_SECS, DEFAULT_MIN_IMPERSONATION_TTL_SECS,
-    DEFAULT_SESSION_USER_ID_KEY, MAX_AUDIT_MAX_SNAPSHOT_BYTES, MIN_AUDIT_MAX_SNAPSHOT_BYTES,
-    default_ban_exempt_paths,
+    DEFAULT_SESSION_USER_ID_KEY, MAX_AUDIT_MAX_SNAPSHOT_BYTES, MAX_AUDIT_PAGE_BYTES,
+    MIN_AUDIT_MAX_SNAPSHOT_BYTES, default_ban_exempt_paths,
 };
 pub use crate::diagnostics::{
-    DbPingReport, DiagnosticsService, EnvCheckItem, EnvRequirement, RuntimeDiagnostics, check_env,
-    check_env_with, check_process_env,
+    DEFAULT_DB_PING_TIMEOUT, DbPingReport, DiagnosticsService, EnvCheckItem, EnvRequirement,
+    RuntimeDiagnostics, check_env, check_env_with, check_process_env,
 };
 pub use crate::error::AdminError;
 pub use crate::impersonation::{
@@ -52,8 +54,9 @@ pub use crate::impersonation::{
     start_impersonation_default, stop_impersonation,
 };
 pub use crate::ops::{
-    AdminOpsOverview, CurrencyRevenue, FlaggedOrderItem, SubscriptionMetricRow,
-    summarize_ops_overview, summarize_ops_overview_limited,
+    AdminOpsOverview, CurrencyRevenue, FlaggedOrderItem, OpsError, SubscriptionMetricRow,
+    summarize_ops_overview, summarize_ops_overview_limited, try_summarize_ops_overview,
+    try_summarize_ops_overview_limited,
 };
 
 laravel::db::migrations!(fn migrations = "database/migrations");

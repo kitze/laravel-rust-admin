@@ -38,6 +38,9 @@ pub const DEFAULT_AUDIT_MAX_PAGE_SIZE: u64 = 200;
 /// Hard upper bound for configured audit log page size.
 pub const ABSOLUTE_MAX_AUDIT_PAGE_SIZE: u64 = 1000;
 
+/// Maximum combined serialized snapshot byte budget for a single audit log page (32 MiB).
+pub const MAX_AUDIT_PAGE_BYTES: usize = 32 * 1024 * 1024;
+
 /// Default paths exempted from [`crate::bans::EnforceUserBan`] so banned or impersonated users
 /// can still sign out or exit impersonation.
 #[must_use]
@@ -165,6 +168,18 @@ impl AdminConfig {
         {
             return Err(format!(
                 "audit page sizes must satisfy 1 <= default <= max <= {ABSOLUTE_MAX_AUDIT_PAGE_SIZE}"
+            ));
+        }
+
+        let max_page_size = usize::try_from(self.audit_max_page_size)
+            .map_err(|_| "audit_max_page_size overflows usize".to_owned())?;
+        let page_bytes = self
+            .audit_max_snapshot_bytes
+            .checked_mul(max_page_size)
+            .ok_or_else(|| "audit page byte budget overflow".to_owned())?;
+        if page_bytes > MAX_AUDIT_PAGE_BYTES {
+            return Err(format!(
+                "audit_max_snapshot_bytes * audit_max_page_size ({page_bytes} bytes) exceeds maximum page budget of {MAX_AUDIT_PAGE_BYTES} bytes"
             ));
         }
 
